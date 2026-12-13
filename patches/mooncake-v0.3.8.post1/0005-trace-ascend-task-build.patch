@@ -1,0 +1,45 @@
+diff --git a/mooncake-transfer-engine/src/transport/ascend_transport/ascend_direct_transport/ascend_direct_transport.cpp b/mooncake-transfer-engine/src/transport/ascend_transport/ascend_direct_transport/ascend_direct_transport.cpp
+--- a/mooncake-transfer-engine/src/transport/ascend_transport/ascend_direct_transport/ascend_direct_transport.cpp
++++ b/mooncake-transfer-engine/src/transport/ascend_transport/ascend_direct_transport/ascend_direct_transport.cpp
+@@ -398,11 +398,31 @@ Status AscendDirectTransport::submitTransferTask(
+ 
+     for (auto index : task_list) {
+         assert(index);
++        if (localCopyTraceEnabled()) {
++            LOG(INFO) << "MOONCAKE_FLOW_TRACE stage=task_pointer ptr="
++                      << static_cast<void *>(index);
++        }
+         auto &task = *index;
+         assert(task.request);
++        if (!task.request) {
++            LOG(ERROR) << "MOONCAKE_FLOW_TRACE stage=null_request";
++            return Status::InvalidArgument("Null transfer request");
++        }
++        if (localCopyTraceEnabled()) {
++            LOG(INFO) << "MOONCAKE_FLOW_TRACE stage=request_pointer ptr="
++                      << static_cast<const void *>(task.request);
++        }
+         auto &request = *task.request;
+         task.total_bytes = request.length;
++        if (localCopyTraceEnabled()) {
++            LOG(INFO) << "MOONCAKE_FLOW_TRACE stage=request_read bytes="
++                      << request.length;
++        }
+         Slice *slice = getSliceCache().allocate();
++        if (localCopyTraceEnabled()) {
++            LOG(INFO) << "MOONCAKE_FLOW_TRACE stage=slice_allocated ptr="
++                      << static_cast<void *>(slice);
++        }
+         slice->source_addr = (char *)request.source;
+         slice->length = request.length;
+         slice->opcode = request.opcode;
+@@ -416,6 +432,9 @@ Status AscendDirectTransport::submitTransferTask(
+         __sync_fetch_and_add(&task.slice_count, 1);
+         slice_list.push_back(slice);
+     }
++    if (localCopyTraceEnabled()) {
++        LOG(INFO) << "MOONCAKE_FLOW_TRACE stage=tasks_ready";
++    }
+ 
+     submitSlices(slice_list);
+     return Status::OK();

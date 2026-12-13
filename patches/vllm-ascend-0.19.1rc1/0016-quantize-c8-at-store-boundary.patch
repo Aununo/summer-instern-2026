@@ -1,0 +1,307 @@
+diff --git a/vllm_ascend/attention/attention_v1.py b/vllm_ascend/attention/attention_v1.py
+index fa25593..83588e1 100644
+--- a/vllm_ascend/attention/attention_v1.py
++++ b/vllm_ascend/attention/attention_v1.py
+@@ -1221,7 +1221,11 @@ class AscendC8AttentionBackendImpl(AscendAttentionBackendImpl):
+                 output[:num_tokens] = attn_output[:num_tokens]
+                 return output
+             elif not self.is_kv_producer:
++                # C8_STORE_BOUNDARY_CONSUMER_PREFILL: external cache hits may
++                # still leave an uncached suffix that must run C8 prefill.
+                 if key is not None and value is not None:
++                    if attn_metadata.attn_state != AscendAttentionState.DecodeOnly:
++                        float_key, float_value = key, value
+                     key, value = self._quantize_kv_to_int8(key, value, layer, attn_metadata.num_actual_tokens)
+                     query, key, value, _ = self.reshape_and_cache(query, key, value, kv_cache, attn_metadata, output)
+                 # pooling model branch
+@@ -1235,6 +1239,19 @@ class AscendC8AttentionBackendImpl(AscendAttentionBackendImpl):
+                     return output
+                 elif attn_metadata.attn_state == AscendAttentionState.DecodeOnly:
+                     return self._forward_c8_decode(query, attn_metadata, output, layer)
++                elif attn_metadata.attn_state == AscendAttentionState.ChunkedPrefill:
++                    return self._forward_c8_chunked_prefill(
++                        query, float_key, float_value, attn_metadata, output, layer
++                    )
++                else:
++                    return self._forward_c8_fused_infer_attention(
++                        query,
++                        float_key if float_key is not None else key,
++                        float_value if float_value is not None else value,
++                        attn_metadata,
++                        output,
++                        layer,
++                    )
+ 
+     def _prepare_c8_scales(self, layer: AttentionLayer, device: torch.device) -> None:
+         """Shard per-channel C8 scales/offsets to this TP rank and pre-compute
+diff --git a/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/ascend_store_connector.py b/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/ascend_store_connector.py
+index 4804880..031ebf2 100644
+--- a/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/ascend_store_connector.py
++++ b/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/ascend_store_connector.py
+@@ -192,7 +192,17 @@ class AscendStoreConnector(KVConnectorBase_V1):
+         if self.kv_role == "kv_consumer":
+             # Don't do save if the role is kv_consumer
+             return
+-        self.connector_worker.save_kv_layer(self._get_connector_metadata())
++        # C8_LAYER_STORE_READY: never let Store read a layer before its cache
++        # write (including INT8 quantization) has completed.
++        layer_metadata = attn_metadata.get(layer_name) if isinstance(attn_metadata, dict) else attn_metadata
++        reshape_cache_event = getattr(layer_metadata, "reshape_cache_event", None)
++        if reshape_cache_event is None:
++            reshape_cache_event = torch.npu.Event()
++            reshape_cache_event.record()
++        reshape_cache_event.synchronize()
++        self.connector_worker.save_kv_layer(
++            self._get_connector_metadata(), layer_name, kv_layer
++        )
+ 
+     def wait_for_save(self):
+         if self.kv_role == "kv_consumer" and not self.consumer_is_to_put:
+diff --git a/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/pool_worker.py b/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/pool_worker.py
+index be8d5d8..5837bba 100644
+--- a/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/pool_worker.py
++++ b/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/pool_worker.py
+@@ -56,6 +56,7 @@ class KVPoolWorker:
+         vllm_config: VllmConfig,
+         use_layerwize: bool,
+     ):
++        self.vllm_config = vllm_config
+         model_config = vllm_config.model_config
+         parallel_config = vllm_config.parallel_config
+         self.dp_rank = parallel_config.data_parallel_rank
+@@ -86,6 +87,13 @@ class KVPoolWorker:
+         self.backend = vllm_config.kv_transfer_config.kv_connector_extra_config.get("backend", "mooncake")
+         self.original_block_size = vllm_config.cache_config.block_size
+         self.block_size = vllm_config.cache_config.block_size
++        quant_config = vllm_config.quant_config
++        self.enable_c8_store_quant = (
++            self.kv_role in ["kv_producer", "kv_both"]
++            and not self.use_mla
++            and quant_config is not None
++            and getattr(quant_config, "enable_c8_quant", False)
++        )
+ 
+         if self.pcp_size > 1:
+             self.block_size *= self.pcp_size
+@@ -199,6 +207,26 @@ class KVPoolWorker:
+                 ptrs.append(base_addr)
+                 lengths.append(region_len)
+ 
++        if self.enable_c8_store_quant:
++            max_batched_tokens = self.vllm_config.scheduler_config.max_num_batched_tokens
++            stage_blocks = max(1, math.ceil(max_batched_tokens / self.block_size))
++            self.c8_store_stage = [
++                torch.empty(
++                    (stage_blocks, *cache.shape[1:]),
++                    dtype=torch.int8,
++                    device=cache.device,
++                )
++                for cache in first_kv_cache_tuple
++            ]
++            for stage in self.c8_store_stage:
++                ptrs.append(stage.data_ptr())
++                lengths.append(stage.numel() * stage.element_size())
++            logger.info(
++                "C8_STORE_BOUNDARY_STAGING blocks=%d tensors=%d",
++                stage_blocks,
++                len(self.c8_store_stage),
++            )
++
+         self.m_store.register_buffer(ptrs, lengths)
+         self.token_database.set_kv_caches_base_addr(self.kv_caches_base_addr)
+         self.token_database.set_block_len(self.block_len)
+@@ -305,7 +333,17 @@ class KVPoolWorker:
+                 num_retrieved_tokens = ret_token_mask.sum().item()
+                 logger.debug("Retrieved %s tokens", num_retrieved_tokens)
+ 
+-    def save_kv_layer(self, connector_metadata: AscendConnectorMetadata) -> None:
++    def save_kv_layer(
++        self,
++        connector_metadata: AscendConnectorMetadata,
++        layer_name: str = "",
++        kv_layer: list[torch.Tensor] | tuple[torch.Tensor, ...] | None = None,
++    ) -> None:
++        if self.enable_c8_store_quant:
++            assert kv_layer is not None
++            self._save_c8_kv_layer(connector_metadata, layer_name, kv_layer)
++            self.current_layer += 1
++            return
+         if self.current_layer == 0:
+             self.layerwise_storers = []
+             current_event = None
+@@ -330,6 +368,100 @@ class KVPoolWorker:
+                 raise
+         self.current_layer = self.current_layer + 1
+ 
++    def _save_c8_kv_layer(
++        self,
++        connector_metadata: AscendConnectorMetadata,
++        layer_name: str,
++        kv_layer: list[torch.Tensor] | tuple[torch.Tensor, ...],
++    ) -> None:
++        if not layer_name:
++            layer_name = list(self.kv_caches)[self.current_layer]
++        layer = self.vllm_config.compilation_config.static_forward_context[layer_name]
++        block_bytes = [stage[0].numel() * stage.element_size() for stage in self.c8_store_stage]
++
++        for request in connector_metadata.requests:
++            if request.can_save is None or not request.can_save:
++                continue
++
++            starts = []
++            ends = []
++            keys = []
++            block_ids = []
++            for start, end, key in self.token_database.process_tokens(
++                request.token_len_chunk, request.block_hashes
++            ):
++                starts.append(start)
++                ends.append(end)
++                keys.append(key.split_layers(self.num_layers)[self.current_layer].to_string())
++                block_ids.append(request.block_ids[start // self.block_size])
++
++            total_blocks = len(keys)
++            if not self.dcp_size > 1:
++                offset = self.tp_rank % self.put_step
++                starts = starts[offset :: self.put_step]
++                ends = ends[offset :: self.put_step]
++                keys = keys[offset :: self.put_step]
++                block_ids = block_ids[offset :: self.put_step]
++
++            exists = self.kv_send_thread.lookup(keys)  # type: ignore[union-attr]
++            missing = [index for index, present in enumerate(exists) if not present]
++            starts = [starts[index] for index in missing]
++            ends = [ends[index] for index in missing]
++            keys = [keys[index] for index in missing]
++            block_ids = [block_ids[index] for index in missing]
++
++            if keys:
++                if len(keys) > self.c8_store_stage[0].shape[0]:
++                    raise RuntimeError(
++                        f"C8 Store staging holds {self.c8_store_stage[0].shape[0]} blocks, got {len(keys)}"
++                    )
++                indices = torch.tensor(block_ids, dtype=torch.long, device=kv_layer[0].device)
++                scales = (
++                    (layer._c8_k_inv_scale, layer._c8_k_offset),
++                    (layer._c8_v_inv_scale, layer._c8_v_offset),
++                )
++                for source, stage, (inv_scale, offset) in zip(
++                    kv_layer, self.c8_store_stage, scales
++                ):
++                    selected = source.index_select(0, indices)
++                    stage[: len(keys)].copy_(
++                        torch.clamp(torch.round(selected * inv_scale + offset), -128, 127).to(torch.int8)
++                    )
++
++                quant_event = torch.npu.Event()
++                quant_event.record()
++                quant_event.synchronize()
++                addrs = [
++                    [
++                        stage.data_ptr() + index * size
++                        for stage, size in zip(self.c8_store_stage, block_bytes)
++                    ]
++                    for index in range(len(keys))
++                ]
++                sizes = [
++                    [size * (end - start) // self.block_size for size in block_bytes]
++                    for start, end in zip(starts, ends)
++                ]
++                self.m_store.put(keys, addrs, sizes)
++
++            if request.is_last_chunk and self.current_layer == self.num_layers - 1:
++                self.kv_send_thread.set_finished_request(request.req_id)  # type: ignore[union-attr]
++
++            logger.info(
++                "Storing KV cache for %d out of %d blocks (missing_count=%d) for request %s",
++                len(keys),
++                total_blocks,
++                len(missing),
++                request.req_id,
++            )
++            logger.info(
++                "C8_STORE_BOUNDARY_QUANT layer=%d blocks=%d slices=%d bytes=%d",
++                self.current_layer,
++                len(keys),
++                len(keys) * len(self.c8_store_stage),
++                sum(sum(item) for item in sizes) if keys else 0,
++            )
++
+     def wait_for_save(self, connector_metadata: AscendConnectorMetadata):
+         current_event = None
+         for request in connector_metadata.requests:
+diff --git a/vllm_ascend/distributed/kv_transfer/utils/mooncake_transfer_engine.py b/vllm_ascend/distributed/kv_transfer/utils/mooncake_transfer_engine.py
+index 7cf309b..d2261fc 100644
+--- a/vllm_ascend/distributed/kv_transfer/utils/mooncake_transfer_engine.py
++++ b/vllm_ascend/distributed/kv_transfer/utils/mooncake_transfer_engine.py
+@@ -5,6 +5,7 @@ class GlobalTE:
+     def __init__(self):
+         self.transfer_engine = None
+         self.is_register_buffer: bool = False
++        self.registered_buffers: list[tuple[int, int]] = []
+         self.transfer_engine_lock = threading.Lock()
+         self.register_buffer_lock = threading.Lock()
+ 
+@@ -31,13 +32,26 @@ class GlobalTE:
+     def register_buffer(self, ptrs: list[int], sizes: list[int]):
+         with self.register_buffer_lock:
+             assert self.transfer_engine is not None, "Transfer engine must be initialized"
+-            if self.is_register_buffer:
+-                return
+             for ptr, size in zip(ptrs, sizes):
++                # MOONCAKE_INCREMENTAL_BUFFER_REGISTRATION: connectors can be
++                # initialized more than once, and later instances may add C8
++                # staging buffers.  The old one-shot boolean silently skipped
++                # those addresses and made every Store put fail with -800.
++                end = ptr + size
++                if any(
++                    registered_ptr <= ptr
++                    and end <= registered_ptr + registered_size
++                    for registered_ptr, registered_size in self.registered_buffers
++                ):
++                    continue
+                 ret_value = self.transfer_engine.register_memory(ptr, size)
+                 if ret_value != 0:
+-                    raise RuntimeError("Mooncake memory registration failed.")
+-            self.is_register_buffer = True
++                    raise RuntimeError(
++                        f"Mooncake memory registration failed: ptr={ptr:#x}, "
++                        f"size={size}, ret={ret_value}"
++                    )
++                self.registered_buffers.append((ptr, size))
++            self.is_register_buffer = bool(self.registered_buffers)
+ 
+ 
+ global_te = GlobalTE()
+diff --git a/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/backend/mooncake_backend.py b/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/backend/mooncake_backend.py
+index 530391f..06ba466 100644
+--- a/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/backend/mooncake_backend.py
++++ b/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/backend/mooncake_backend.py
+@@ -120,13 +120,20 @@ class MooncakeBackend(Backend):
+         return self.store.batch_is_exist(keys)
+ 
+     def put(self, keys: list[str], addrs: list[list[int]], sizes: list[list[int]]):
+-        try:
+-            res = self.store.batch_put_from_multi_buffers(keys, addrs, sizes, self.put_config)
+-            for value in res:
+-                if value < 0:
+-                    logger.error("Failed to put key %s,res:%s", keys, res)
+-        except Exception as e:
+-            logger.error("Failed to put key %s,error:%s", keys, e)
++        res = self.store.batch_put_from_multi_buffers(keys, addrs, sizes, self.put_config)
++        failures = [value for value in res if value < 0]
++        if failures:
++            codes = sorted(set(failures))
++            logger.error(
++                "Failed to put %d/%d keys, codes=%s",
++                len(failures),
++                len(keys),
++                codes,
++            )
++            raise RuntimeError(
++                f"Mooncake Store put failed for {len(failures)}/{len(keys)} "
++                f"keys, codes={codes}"
++            )
+ 
+     def get(self, keys: list[str], addrs: list[list[int]], sizes: list[list[int]]):
+         try:

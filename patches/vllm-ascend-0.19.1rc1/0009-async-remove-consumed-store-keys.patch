@@ -1,0 +1,56 @@
+diff --git a/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/backend/mooncake_backend.py b/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/backend/mooncake_backend.py
+--- a/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/backend/mooncake_backend.py
++++ b/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/backend/mooncake_backend.py
+@@ -2,5 +2,6 @@ import json
+ import os
+ import time
++from concurrent.futures import ThreadPoolExecutor
+ from dataclasses import dataclass
+ from pathlib import Path
+ 
+@@ -81,6 +82,8 @@ class MooncakeBackend(Backend):
+             elif segment_file and store_role == "kv_producer":
+                 local_rank = get_world_group().local_rank
+                 path = Path(f"{segment_file}.{local_rank}")
+-                deadline = time.monotonic() + 120
++                deadline = time.monotonic() + float(
++                    os.getenv("MC_ASCEND_SEGMENT_WAIT_SECONDS", "600")
++                )
+                 while time.monotonic() < deadline:
+                     if path.is_file():
+@@ -95,6 +98,13 @@ class MooncakeBackend(Backend):
+ 
+             self.put_config = ReplicateConfig()
+             self.put_config.preferred_segment = target_segment
++            self.cleanup_executor = (
++                ThreadPoolExecutor(max_workers=1, thread_name_prefix="MooncakeStoreCleanup")
++                if os.getenv("MC_STORE_REMOVE_AFTER_GET") == "1"
++                else None
++            )
++            if self.cleanup_executor is not None:
++                logger.info("MOONCAKE_STORE_REMOVE_AFTER_GET_ENABLED")
+         else:
+             raise NotImplementedError(f"MooncakeBackend does not support protocol {self.config.protocol!r}.")
+ 
+@@ -125,8 +133,21 @@ class MooncakeBackend(Backend):
+                 if value < 0:
+                     logger.error("Failed to get key %s, res:%s", keys, res)
++            if self.cleanup_executor is not None:
++                self.cleanup_executor.submit(self._remove_keys, keys.copy())
+         except Exception as e:
+             logger.error("Failed to get key %s, error:%s", keys, e)
+ 
++    def _remove_keys(self, keys: list[str]):
++        try:
++            failed = sum(self.store.remove(key) != 0 for key in keys)
++        except Exception as e:
++            logger.error("MOONCAKE_STORE_CLEANUP_FAILED keys=%d error:%s", len(keys), e)
++            return
++        if failed:
++            logger.error("MOONCAKE_STORE_CLEANUP_FAILED keys=%d failed=%d", len(keys), failed)
++        else:
++            logger.info("MOONCAKE_STORE_CLEANUP_OK keys=%d", len(keys))
++
+ 
+ @dataclass
+ class MooncakeStoreConfig:

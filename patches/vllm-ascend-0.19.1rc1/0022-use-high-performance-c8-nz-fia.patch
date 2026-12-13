@@ -1,0 +1,21 @@
+diff --git a/vllm_ascend/attention/attention_v1.py b/vllm_ascend/attention/attention_v1.py
+--- a/vllm_ascend/attention/attention_v1.py
++++ b/vllm_ascend/attention/attention_v1.py
+@@ -1425,6 +1425,8 @@ class AscendC8AttentionBackendImpl(AscendAttentionBackendImpl):
+             block_size=block_size,
+             key_antiquant_mode=0,
+             value_antiquant_mode=0,
++            # C8_NZ_HIGH_PERFORMANCE: required for GQA antiquant with KV NZ.
++            inner_precise=1,
+             sparse_mode=0,
+         )
+         attn_output = attn_output.squeeze(2)
+@@ -1476,6 +1478,8 @@ class AscendC8AttentionBackendImpl(AscendAttentionBackendImpl):
+                 block_size=block_size,
+                 key_antiquant_mode=0,
+                 value_antiquant_mode=0,
++                # C8_NZ_HIGH_PERFORMANCE: required for GQA antiquant with KV NZ.
++                inner_precise=1,
+                 sparse_mode=0,
+             )
+             output[:num_decode_tokens] = attn_out.squeeze(2)

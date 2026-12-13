@@ -1,0 +1,63 @@
+--- a/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/pool_worker.py
++++ b/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/pool_worker.py
+@@ -157,6 +157,7 @@
+         self.kv_recv_thread: KVTransferThread | None = None
+ 
+         self.finished_store_req: set[str] = set()
++        self.finished_layerwise_store_req: set[str] = set()
+ 
+     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
+         _, first_kv_cache_tuple = next(iter(kv_caches.items()))
+@@ -479,14 +480,20 @@
+                 yield
+ 
+     def get_finished(self, finished_req_ids: set[str], meta: AscendConnectorMetadata) -> tuple[set[str], set[str]]:
+-        done_sending = (
+-            self.get_and_clear_finished_requests(
++        if self.use_layerwise and (self.kv_role in ["kv_producer", "kv_both"] or self.consumer_is_to_put):
++            done_sending = self.get_and_clear_finished_layerwise_requests(
+                 finished_req_ids,
+-                meta,  # type: ignore[union-attr]
++                meta,
++            )
++        else:
++            done_sending = (
++                self.get_and_clear_finished_requests(
++                    finished_req_ids,
++                    meta,  # type: ignore[union-attr]
++                )
++                if self.kv_role in ["kv_producer", "kv_both"] or self.consumer_is_to_put
++                else set()
+             )
+-            if self.kv_role in ["kv_producer", "kv_both"] or self.consumer_is_to_put
+-            else set()
+-        )
+ 
+         done_recving = (
+             self.kv_recv_thread.get_and_clear_finished_requests(  # type: ignore[union-attr]
+@@ -504,6 +511,25 @@
+             )
+         return done_sending, done_recving
+ 
++    def get_and_clear_finished_layerwise_requests(
++        self, finished_req_ids: set[str], meta: AscendConnectorMetadata
++    ) -> set[str]:
++        """Report a send only after both inference and layer-wise put finish."""
++        completed_puts = self.kv_send_thread.get_and_clear_finished_requests()  # type: ignore[union-attr]
++        self.finished_layerwise_store_req.update(completed_puts)
++        self.finished_store_req.update(finished_req_ids)
++
++        for req_id in meta.preempted_req_ids:
++            self.finished_layerwise_store_req.discard(req_id)
++            self.finished_store_req.discard(req_id)
++
++        finished_sending = self.finished_layerwise_store_req.intersection(
++            self.finished_store_req
++        )
++        self.finished_layerwise_store_req.difference_update(finished_sending)
++        self.finished_store_req.difference_update(finished_sending)
++        return finished_sending
++
+     def get_and_clear_finished_requests(self, finished_req_ids, meta: AscendConnectorMetadata) -> set[str]:
+         finished_sending = set()
+         for req_id in meta.preempted_req_ids:

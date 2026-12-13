@@ -1,0 +1,32 @@
+# Private workspace files
+/backup/
+/modelmate-skill/
+/.agents/
+/.aws/
+/.codex/
+/.vscode/
+.env
+authkey
+*:Zone.Identifier
+
+# Local dependencies and build products
+.venv/
+/envs/
+/models/
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+build-*/
+cmake-build-*/
+*.o
+*.a
+*.so
+*.so.*
+
+# Generated measurements and figures
+results/
+runs/
+logs/
+*.log
+*.pid

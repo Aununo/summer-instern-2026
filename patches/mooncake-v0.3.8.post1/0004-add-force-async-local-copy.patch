@@ -1,0 +1,16 @@
+diff --git a/mooncake-transfer-engine/src/transport/ascend_transport/ascend_direct_transport/ascend_direct_transport.cpp b/mooncake-transfer-engine/src/transport/ascend_transport/ascend_direct_transport/ascend_direct_transport.cpp
+--- a/mooncake-transfer-engine/src/transport/ascend_transport/ascend_direct_transport/ascend_direct_transport.cpp
++++ b/mooncake-transfer-engine/src/transport/ascend_transport/ascend_direct_transport/ascend_direct_transport.cpp
+@@ -984,6 +984,12 @@ void AscendDirectTransport::localCopy(TransferRequest::OpCode opcode,
+     if (kind == ACL_MEMCPY_DEVICE_TO_DEVICE) {
+         return copyWithAsync(opcode, slice_list, kind);
+     }
++    if (std::getenv("MC_ASCEND_LOCAL_COPY_FORCE_ASYNC") != nullptr) {
++        if (localCopyTraceEnabled()) {
++            LOG(INFO) << "MOONCAKE_FLOW_TRACE stage=force_async";
++        }
++        return copyWithAsync(opcode, slice_list, kind);
++    }
+     auto left_num = slice_list.size();
+     size_t slice_index = 0;
+     while (left_num > 0) {

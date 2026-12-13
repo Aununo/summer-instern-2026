@@ -1,0 +1,44 @@
+diff --git a/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/backend/mooncake_backend.py b/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/backend/mooncake_backend.py
+--- a/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/backend/mooncake_backend.py
++++ b/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/backend/mooncake_backend.py
+@@ -2,6 +2,8 @@
+ import json
+ import os
++import time
+ from dataclasses import dataclass
++from pathlib import Path
+ 
+ import regex as re
+ import torch
+@@ -64,7 +66,30 @@ class MooncakeBackend(Backend):
+                 logger.error(msg)
+                 raise RuntimeError(msg)
++
++            target_segment = self.local_seg
++            segment_file = os.getenv("MC_ASCEND_CONSUMER_SEGMENT_FILE")
++            store_role = os.getenv("MC_ASCEND_STORE_ROLE")
++            if segment_file and store_role == "kv_consumer":
++                path = Path(segment_file)
++                temporary = path.with_name(f"{path.name}.{os.getpid()}")
++                temporary.write_text(self.local_seg)
++                os.replace(temporary, path)
++                logger.info("Published consumer Mooncake segment %s", self.local_seg)
++            elif segment_file and store_role == "kv_producer":
++                path = Path(segment_file)
++                deadline = time.monotonic() + 120
++                while time.monotonic() < deadline:
++                    if path.is_file():
++                        target_segment = path.read_text().strip()
++                        if target_segment:
++                            break
++                    time.sleep(0.1)
++                else:
++                    raise RuntimeError("Timed out waiting for consumer Mooncake segment")
++                logger.info("Using consumer Mooncake segment %s", target_segment)
++
+             self.put_config = ReplicateConfig()
+-            self.put_config.preferred_segment = self.local_seg
++            self.put_config.preferred_segment = target_segment
+         else:
+             raise NotImplementedError(f"MooncakeBackend does not support protocol {self.config.protocol!r}.")
+ 

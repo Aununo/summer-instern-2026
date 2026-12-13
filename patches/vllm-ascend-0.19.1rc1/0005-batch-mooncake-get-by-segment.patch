@@ -1,0 +1,12 @@
+diff --git a/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/backend/mooncake_backend.py b/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/backend/mooncake_backend.py
+--- a/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/backend/mooncake_backend.py
++++ b/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/backend/mooncake_backend.py
+@@ -93,7 +93,7 @@ class MooncakeBackend(Backend):
+ 
+     def get(self, keys: list[str], addrs: list[list[int]], sizes: list[list[int]]):
+         try:
+-            res = self.store.batch_get_into_multi_buffers(keys, addrs, sizes)
++            res = self.store.batch_get_into_multi_buffers(keys, addrs, sizes, True)
+             for value in res:
+                 if value < 0:
+                     logger.error("Failed to get key %s, res:%s", keys, res)

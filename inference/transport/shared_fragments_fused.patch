@@ -1,0 +1,342 @@
+--- a/mooncake-transfer-engine/src/transport/ascend_transport/ascend_direct_transport/ascend_direct_transport.cpp
++++ b/mooncake-transfer-engine/src/transport/ascend_transport/ascend_direct_transport/ascend_direct_transport.cpp
+@@ -18,6 +18,7 @@
+ #include <glog/logging.h>
+ 
+ #include <algorithm>
++#include "fragment_plan.h"
+ #include <dlfcn.h>
+ #include <utility>
+ 
+@@ -70,6 +71,21 @@
+ bool localCopyTraceEnabled() {
+     return std::getenv("MC_ASCEND_LOCAL_COPY_TRACE") != nullptr;
+ }
++
++bool localCopyDetailTraceEnabled() {
++    const char* value = std::getenv("MC_ASCEND_LOCAL_COPY_DETAIL_TRACE");
++    return value && std::string(value) == "1";
++}
++
++size_t copyFragmentBytes() {
++    const char* value = std::getenv("MC_ASCEND_COPY_SLICE_BYTES");
++    if (!value || std::string(value) == "0") return 0;
++    if (std::string(value) == "8192") return 8192;
++    if (std::string(value) == "16384") return 16384;
++    LOG(WARNING) << "Invalid MC_ASCEND_COPY_SLICE_BYTES=" << value;
++    return 0;
++}
++
+ 
+ using AivRegularCopyFn = aclError (*)(void *, void *, uint32_t, uint32_t,
+                                       uint32_t, uint32_t, aclrtStream);
+@@ -382,7 +398,7 @@
+ }
+ 
+ void AscendDirectTransport::submitSlices(std::vector<Slice *> &slice_list) {
+-    if (localCopyTraceEnabled()) {
++    if (localCopyDetailTraceEnabled()) {
+         LOG(INFO) << "MOONCAKE_FLOW_TRACE stage=submit_slices slices="
+                   << slice_list.size();
+     }
+@@ -394,7 +410,7 @@
+         enqueue([this, moved_slices = std::move(slices)] {
+             static thread_local bool context_set = false;
+             if (!context_set) {
+-                if (localCopyTraceEnabled()) {
++                if (localCopyDetailTraceEnabled()) {
+                     LOG(INFO)
+                         << "MOONCAKE_FLOW_TRACE stage=set_worker_context";
+                 }
+@@ -406,7 +422,7 @@
+                 }
+                 context_set = true;
+             }
+-            if (localCopyTraceEnabled()) {
++            if (localCopyDetailTraceEnabled()) {
+                 LOG(INFO) << "MOONCAKE_FLOW_TRACE stage=process_slices slices="
+                           << moved_slices.size();
+             }
+@@ -427,72 +443,40 @@
+             std::to_string(batch_id));
+     }
+ 
+-    auto cur_task_size = batch_desc.task_list.size();
+-    batch_desc.task_list.resize(cur_task_size + entries.size());
+-    std::vector<Slice *> slice_list;
+-    slice_list.reserve(entries.size());
+-
+-    for (auto &request : entries) {
+-        TransferTask &task = batch_desc.task_list[cur_task_size];
+-        ++cur_task_size;
++    const auto begin = batch_desc.task_list.size();
++    batch_desc.task_list.resize(begin + entries.size());
++    std::vector<TransferTask*> tasks;
++    for (size_t i = 0; i < entries.size(); ++i) {
++        auto& task = batch_desc.task_list[begin + i];
++        task.request = &entries[i];
++        tasks.push_back(&task);
++    }
++    auto result = submitTransferTask(tasks);
++    for (auto* task : tasks) task->request = nullptr;
++    return result;
++}
++
++Status AscendDirectTransport::submitTransferTask(
++    const std::vector<TransferTask *> &task_list) {
++    std::vector<size_t> lengths;
++    for (const auto* task : task_list) {
++        if (!task || !task->request) return Status::InvalidArgument("Null transfer request");
++        lengths.push_back(task->request->length);
++    }
++    const size_t fragment_bytes = copyFragmentBytes();
++    const auto parts = planCopyParts(lengths, fragment_bytes);
++    std::vector<Slice*> slice_list;
++    slice_list.reserve(parts.size());
++    for (const auto& part : parts) {
++        auto& task = *task_list[part.parent];
++        const auto& request = *task.request;
+         task.total_bytes = request.length;
+-        Slice *slice = getSliceCache().allocate();
+-        slice->source_addr = request.source;
+-        slice->length = request.length;
++        auto* slice = getSliceCache().allocate();
++        slice->source_addr = static_cast<char*>(request.source) + part.offset;
++        slice->length = part.length;
+         slice->opcode = request.opcode;
+         slice->target_id = request.target_id;
+-        slice->ascend_direct.dest_addr = request.target_offset;
+-        slice->task = &task;
+-        slice->status = Slice::PENDING;
+-        task.slice_list.push_back(slice);
+-        __sync_fetch_and_add(&task.slice_count, 1);
+-        slice_list.push_back(slice);
+-    }
+-    submitSlices(slice_list);
+-    return Status::OK();
+-}
+-
+-Status AscendDirectTransport::submitTransferTask(
+-    const std::vector<TransferTask *> &task_list) {
+-    std::vector<Slice *> slice_list;
+-    slice_list.reserve(task_list.size());
+-    if (localCopyTraceEnabled()) {
+-        LOG(INFO) << "MOONCAKE_FLOW_TRACE stage=submit_tasks tasks="
+-                  << task_list.size();
+-    }
+-
+-    for (auto index : task_list) {
+-        assert(index);
+-        if (localCopyTraceEnabled()) {
+-            LOG(INFO) << "MOONCAKE_FLOW_TRACE stage=task_pointer ptr="
+-                      << static_cast<void *>(index);
+-        }
+-        auto &task = *index;
+-        assert(task.request);
+-        if (!task.request) {
+-            LOG(ERROR) << "MOONCAKE_FLOW_TRACE stage=null_request";
+-            return Status::InvalidArgument("Null transfer request");
+-        }
+-        if (localCopyTraceEnabled()) {
+-            LOG(INFO) << "MOONCAKE_FLOW_TRACE stage=request_pointer ptr="
+-                      << static_cast<const void *>(task.request);
+-        }
+-        auto &request = *task.request;
+-        task.total_bytes = request.length;
+-        if (localCopyTraceEnabled()) {
+-            LOG(INFO) << "MOONCAKE_FLOW_TRACE stage=request_read bytes="
+-                      << request.length;
+-        }
+-        Slice *slice = getSliceCache().allocate();
+-        if (localCopyTraceEnabled()) {
+-            LOG(INFO) << "MOONCAKE_FLOW_TRACE stage=slice_allocated ptr="
+-                      << static_cast<void *>(slice);
+-        }
+-        slice->source_addr = (char *)request.source;
+-        slice->length = request.length;
+-        slice->opcode = request.opcode;
+-        slice->target_id = request.target_id;
+-        slice->ascend_direct.dest_addr = request.target_offset;
++        slice->ascend_direct.dest_addr = request.target_offset + part.offset;
+         slice->task = &task;
+         slice->status = Slice::PENDING;
+         slice->ts = 0;
+@@ -501,9 +485,14 @@
+         slice_list.push_back(slice);
+     }
+     if (localCopyTraceEnabled()) {
+-        LOG(INFO) << "MOONCAKE_FLOW_TRACE stage=tasks_ready";
+-    }
+-
++        size_t bytes = 0;
++        for (auto length : lengths) bytes += length;
++        LOG(INFO) << "MOONCAKE_COPY_GEOMETRY implementation=SHARED_HEAD_FRAGMENT_V1"
++                  << " original_slices=" << lengths.size()
++                  << " slices=" << parts.size() << " bytes=" << bytes
++                  << " fragment_bytes=" << fragment_bytes;
++    }
++    // All child counts are published before any worker can finish a parent task.
+     submitSlices(slice_list);
+     return Status::OK();
+ }
+@@ -886,7 +875,7 @@
+     if (slice_list.empty()) {
+         return;
+     }
+-    if (localCopyTraceEnabled()) {
++    if (localCopyDetailTraceEnabled()) {
+         LOG(INFO) << "MOONCAKE_FLOW_TRACE stage=lookup_segment";
+     }
+     auto it = need_update_metadata_segs_.find(slice_list[0]->target_id);
+@@ -921,7 +910,7 @@
+         return;
+     }
+     if (target_adxl_engine_name == local_adxl_engine_name_) {
+-        if (localCopyTraceEnabled()) {
++        if (localCopyDetailTraceEnabled()) {
+             LOG(INFO) << "MOONCAKE_FLOW_TRACE stage=local_copy";
+         }
+         auto start = std::chrono::steady_clock::now();
+@@ -1102,7 +1091,7 @@
+         kind = (opcode == TransferRequest::WRITE) ? ACL_MEMCPY_DEVICE_TO_HOST
+                                                   : ACL_MEMCPY_HOST_TO_DEVICE;
+     }
+-    if (localCopyTraceEnabled()) {
++    if (localCopyDetailTraceEnabled()) {
+         size_t index = 0;
+         for (const auto *slice : slice_list) {
+             LOG(INFO) << "MOONCAKE_SEGMENT_TRACE kind=" << memcpyKindName(kind)
+@@ -1127,14 +1116,14 @@
+         std::getenv("MC_ASCEND_LOCAL_COPY_FORCE_SYNC");
+     if (force_sync != nullptr && force_sync[0] == '1' &&
+         force_sync[1] == '\0') {
+-        if (localCopyTraceEnabled()) {
++        if (localCopyDetailTraceEnabled()) {
+             LOG(INFO) << "MOONCAKE_FLOW_TRACE stage=force_sync "
+                          "implementation=SDMA_FORCE_SYNC_V9";
+         }
+         return copyWithSync(opcode, slice_list, kind);
+     }
+     if (std::getenv("MC_ASCEND_LOCAL_COPY_FORCE_ASYNC") != nullptr) {
+-        if (localCopyTraceEnabled()) {
++        if (localCopyDetailTraceEnabled()) {
+             LOG(INFO) << "MOONCAKE_FLOW_TRACE stage=force_async";
+         }
+         return copyWithAsync(opcode, slice_list, kind);
+@@ -1154,9 +1143,50 @@
+ 
+ 
+ bool AscendDirectTransport::copyWithHybridAiv(
+-    TransferRequest::OpCode opcode, const std::vector<Slice *> &slice_list,
++    TransferRequest::OpCode opcode, const std::vector<Slice *> &input_slices,
+     aclrtMemcpyKind kind) {
+     constexpr size_t kCopyWidth = 64;
++
++    const bool merged = copyFragmentBytes() != 0;
++    std::vector<Slice> views;
++    std::vector<Slice*> execution;
++    std::vector<std::vector<size_t>> members;
++    if (merged) {
++        std::vector<CopySpan> spans;
++        for (const auto* slice : input_slices) {
++            spans.push_back({reinterpret_cast<size_t>(slice->task),
++                             reinterpret_cast<uintptr_t>(slice->source_addr),
++                             slice->ascend_direct.dest_addr, slice->length});
++        }
++        members = coalesceCopySpans(spans);
++        views.reserve(members.size());
++        for (const auto& group : members) {
++            views.push_back(*input_slices[group.front()]);
++            auto& view = views.back();
++            view.length = 0;
++            view.task = nullptr;
++            for (auto index : group) view.length += input_slices[index]->length;
++            execution.push_back(&view);
++        }
++    }
++    const auto& slice_list = merged ? execution : input_slices;
++    auto finish = [&](Slice* slice, bool success) {
++        if (!merged) {
++            auto* original = slice;
++            if (success) original->markSuccess(); else original->markFailed();
++        } else {
++            for (auto index : members[slice - views.data()]) {
++                auto* original = input_slices[index];
++                if (success) original->markSuccess(); else original->markFailed();
++            }
++        }
++    };
++    auto input_count = [&](const std::vector<Slice*>& copied) {
++        size_t count = 0;
++        for (auto* slice : copied) count += merged ? members[slice - views.data()].size() : 1;
++        return count;
++    };
++
+ 
+     auto copy = loadAivRegularCopy();
+     if (copy == nullptr) return false;
+@@ -1179,7 +1209,7 @@
+         }
+         return static_cast<size_t>(value);
+     }();
+-    static const size_t submessage_bytes = [] {
++    static const size_t configured_submessage_bytes = [] {
+         const char *text = std::getenv("MC_ASCEND_AIV_SUBMESSAGE_BYTES");
+         if (text == nullptr || text[0] == '\0') return size_t{0};
+         char *end = nullptr;
+@@ -1192,6 +1222,11 @@
+         }
+         return static_cast<size_t>(value);
+     }();
++
++    const size_t fragment_bytes = copyFragmentBytes();
++    const size_t submessage_bytes = fragment_bytes
++        ? std::min(fragment_bytes, configured_submessage_bytes ? configured_submessage_bytes : fragment_bytes)
++        : configured_submessage_bytes;
+ 
+     auto endpoints = [opcode](Slice *slice) {
+         const uintptr_t local = reinterpret_cast<uintptr_t>(slice->source_addr);
+@@ -1391,34 +1426,36 @@
+             sdma_bytes += length;
+         } else {
+             LOG(ERROR) << "Hybrid SDMA enqueue failed, ret:" << ret;
+-            slice->markFailed();
++            finish(slice, false);
+         }
+     }
+ 
+     const aclError ret =
+         aclrtSynchronizeStreamWithTimeout(stream_, transfer_timeout_);
+     if (ret == ACL_ERROR_NONE) {
+-        for (auto *slice : aiv_slices) slice->markSuccess();
+-        for (auto *slice : copied_sdma_slices) slice->markSuccess();
++        for (auto *slice : aiv_slices) finish(slice, true);
++        for (auto *slice : copied_sdma_slices) finish(slice, true);
+         LOG(INFO) << "MOONCAKE_HYBRID_COPY backend="
+                   << (aiv_slices.empty() ? "sdma_fallback" : "aiv_h2d_load_store")
+                   << " implementation=AIV_H2D_BYTE_CAPPED_FUSION_V6"
+                   << " feature=AIV_H2D_INTERNAL_SUBMESSAGES_V7"
+                   << " layout=AIV_H2D_NESTED_SUBMESSAGES_V8"
+                   << " kind=" << memcpyKindName(kind)
+-                  << " aiv_slices=" << aiv_slices.size()
++                  << " optimization=AIV_PARENT_VIEW_FUSION_V11"
++                  << " aiv_execution_views=" << aiv_slices.size()
++                  << " aiv_slices=" << input_count(aiv_slices)
+                   << " aiv_messages=" << aiv_messages
+                   << " aiv_submessage_bytes=" << submessage_bytes
+                   << " aiv_bytes=" << aiv_bytes
+                   << " aiv_launches=" << aiv_launches
+                   << " aiv_launch_cap_bytes=" << max_bytes_per_launch
+-                  << " sdma_slices=" << copied_sdma_slices.size()
++                  << " sdma_slices=" << input_count(copied_sdma_slices)
+                   << " sdma_bytes=" << sdma_bytes;
+     } else {
+         LOG(ERROR) << "Hybrid AIV/SDMA stream failed, ret:" << ret;
+         (void)aclrtStreamAbort(stream_);
+-        for (auto *slice : aiv_slices) slice->markFailed();
+-        for (auto *slice : copied_sdma_slices) slice->markFailed();
++        for (auto *slice : aiv_slices) finish(slice, false);
++        for (auto *slice : copied_sdma_slices) finish(slice, false);
+     }
+     return true;
+ }

@@ -1,0 +1,10 @@
+diff --git a/mooncake-common/src/CMakeLists.txt b/mooncake-common/src/CMakeLists.txt
+--- a/mooncake-common/src/CMakeLists.txt
++++ b/mooncake-common/src/CMakeLists.txt
+@@ -10,5 +10,6 @@ target_link_libraries(mooncake_common PUBLIC
+     yaml-cpp
+     jsoncpp
++    yalantinglibs::yalantinglibs
+ )
+ 
+ if (BUILD_SHARED_LIBS)

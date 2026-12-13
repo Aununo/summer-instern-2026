@@ -1,0 +1,28 @@
+diff --git a/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/backend/mooncake_backend.py b/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/backend/mooncake_backend.py
+--- a/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/backend/mooncake_backend.py
++++ b/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/backend/mooncake_backend.py
+@@ -20,6 +20,6 @@ class MooncakeBackend(Backend):
+     def __init__(self, parallel_config: ParallelConfig):
+         try:
+-            from mooncake.store import MooncakeDistributedStore  # type: ignore
++            from mooncake.store import MooncakeDistributedStore, ReplicateConfig  # type: ignore
+         except ImportError as e:
+             raise ImportError(
+                 "Please install mooncake by following the instructions at "
+@@ -65,5 +65,7 @@ class MooncakeBackend(Backend):
+                 logger.error(msg)
+                 raise RuntimeError(msg)
++            self.put_config = ReplicateConfig()
++            self.put_config.preferred_segment = self.local_seg
+         else:
+             raise NotImplementedError(f"MooncakeBackend does not support protocol {self.config.protocol!r}.")
+ 
+@@ -82,7 +84,7 @@ class MooncakeBackend(Backend):
+ 
+     def put(self, keys: list[str], addrs: list[list[int]], sizes: list[list[int]]):
+         try:
+-            res = self.store.batch_put_from_multi_buffers(keys, addrs, sizes)
++            res = self.store.batch_put_from_multi_buffers(keys, addrs, sizes, self.put_config)
+             for value in res:
+                 if value < 0:
+                     logger.error("Failed to put key %s,res:%s", keys, res)

@@ -1,0 +1,37 @@
+diff --git a/vllm_ascend/attention/attention_v1.py b/vllm_ascend/attention/attention_v1.py
+--- a/vllm_ascend/attention/attention_v1.py
++++ b/vllm_ascend/attention/attention_v1.py
+@@ -1276,13 +1276,26 @@ class AscendC8AttentionBackendImpl(AscendAttentionBackendImpl):
+             slots = attn_metadata.slot_mapping
+             encoder_decoder = self.attn_type == AttentionType.ENCODER_DECODER
+             block_size = self.vllm_config.cache_config.block_size
+-            torch_npu.npu_scatter_pa_kv_cache(
+-                key=key[: attn_metadata.num_actual_tokens] if not encoder_decoder else key,
+-                value=value[: attn_metadata.num_actual_tokens] if not encoder_decoder else value,
+-                key_cache=self._nz_5d_view(self.key_cache, block_size),
+-                value_cache=self._nz_5d_view(self.value_cache, block_size),
+-                slot_mapping=slots[: attn_metadata.num_actual_tokens] if not encoder_decoder else slots,
+-            )
++            if not encoder_decoder:
++                key = key[: attn_metadata.num_actual_tokens]
++                value = value[: attn_metadata.num_actual_tokens]
++                slots = slots[: attn_metadata.num_actual_tokens]
++            valid = slots >= 0
++            slots = slots[valid].to(torch.long)
++            block_ids = torch.div(slots, block_size, rounding_mode="floor")
++            block_offsets = slots % block_size
++            key_values = key[valid].contiguous().view(
++                -1, self.num_kv_heads, self.head_size // 32, 32
++            )
++            value_values = value[valid].contiguous().view(
++                -1, self.num_kv_heads, self.head_size // 32, 32
++            )
++            key_cache_nz = self._nz_5d_view(self.key_cache, block_size)
++            value_cache_nz = self._nz_5d_view(self.value_cache, block_size)
++            # C8_NZ_MANUAL_SCATTER: CANN 8.5 ScatterPaKvCache accepts only
++            # logical 4D cache tensors; write its 5D NZ storage directly.
++            key_cache_nz[block_ids, :, :, block_offsets, :] = key_values
++            value_cache_nz[block_ids, :, :, block_offsets, :] = value_values
+         return query, key, value, output
+ 
+     def _prepare_c8_scales(self, layer: AttentionLayer, device: torch.device) -> None:

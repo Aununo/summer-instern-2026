@@ -1,0 +1,28 @@
+cmake_minimum_required(VERSION 3.16)
+project(mooncake_aiv_bridge LANGUAGES C CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(SOC_VERSION "Ascend910_9382" CACHE STRING "Ascend SoC version")
+set(ASCEND_CANN_PACKAGE_PATH "/usr/local/Ascend/cann" CACHE PATH "CANN installation path")
+foreach(directory compiler/tikcpp/ascendc_kernel_cmake aarch64-linux/tikcpp/ascendc_kernel_cmake tools/tikcpp/ascendc_kernel_cmake)
+    if(EXISTS "${ASCEND_CANN_PACKAGE_PATH}/${directory}/ascendc.cmake")
+        include("${ASCEND_CANN_PACKAGE_PATH}/${directory}/ascendc.cmake")
+        break()
+    endif()
+endforeach()
+if(NOT COMMAND ascendc_library)
+    message(FATAL_ERROR "CANN Ascend C kernel build support was not found")
+endif()
+
+set(KERNEL_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../H2D-transfer-lantency/kernels")
+ascendc_library(aiv_direct_cpu_kernel SHARED "${KERNEL_DIR}/aiv_direct_cpu_kernel.cpp")
+ascendc_library(aiv_direct_cpu_dual_kernel SHARED "${KERNEL_DIR}/aiv_direct_cpu_dual_kernel.cpp")
+ascendc_library(aiv_scatter_kernel SHARED "${CMAKE_CURRENT_SOURCE_DIR}/aiv_scatter_kernel.cpp")
+add_library(mooncake_aiv_bridge SHARED mooncake_aiv_bridge.cpp)
+target_include_directories(mooncake_aiv_bridge PRIVATE "${ASCEND_CANN_PACKAGE_PATH}/include")
+target_compile_definitions(mooncake_aiv_bridge PRIVATE _GLIBCXX_USE_CXX11_ABI=0)
+target_link_directories(mooncake_aiv_bridge PRIVATE "${ASCEND_CANN_PACKAGE_PATH}/lib64")
+target_link_libraries(mooncake_aiv_bridge PRIVATE ascendcl host_intf_pub
+    aiv_direct_cpu_kernel aiv_direct_cpu_dual_kernel aiv_scatter_kernel)
+set_target_properties(mooncake_aiv_bridge PROPERTIES
+    BUILD_RPATH "${ASCEND_CANN_PACKAGE_PATH}/lib64;${CMAKE_CURRENT_BINARY_DIR}/lib")

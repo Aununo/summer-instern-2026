@@ -1,0 +1,12 @@
+diff --git a/mooncake-transfer-engine/src/transport/ascend_transport/ascend_direct_transport/ascend_direct_transport.cpp b/mooncake-transfer-engine/src/transport/ascend_transport/ascend_direct_transport/ascend_direct_transport.cpp
+--- a/mooncake-transfer-engine/src/transport/ascend_transport/ascend_direct_transport/ascend_direct_transport.cpp
++++ b/mooncake-transfer-engine/src/transport/ascend_transport/ascend_direct_transport/ascend_direct_transport.cpp
+@@ -57,7 +57,7 @@ const char *memcpyKindName(aclrtMemcpyKind kind) {
+     }
+ }
+ 
+-size_t totalBytes(const std::vector<Slice *> &slice_list) {
++size_t totalBytes(const std::vector<Transport::Slice *> &slice_list) {
+     size_t bytes = 0;
+     for (const auto *slice : slice_list) bytes += slice->length;
+     return bytes;

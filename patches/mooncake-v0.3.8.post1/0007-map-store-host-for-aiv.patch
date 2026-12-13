@@ -1,0 +1,124 @@
+diff --git a/mooncake-store/src/utils.cpp b/mooncake-store/src/utils.cpp
+--- a/mooncake-store/src/utils.cpp
++++ b/mooncake-store/src/utils.cpp
+@@ -8,8 +8,11 @@
+ 
+ #include <algorithm>
++#include <cstdlib>
+ #include <random>
+ #include <cerrno>
+ #include <cstring>
++#include <mutex>
++#include <unordered_map>
+ #include <sys/mman.h>
+ #ifdef USE_ASCEND_DIRECT
+ #include "acl/acl.h"
+@@ -19,6 +22,20 @@
+ 
+ namespace mooncake {
+ 
++#ifdef USE_ASCEND_DIRECT
++namespace {
++
++bool aivHostMappingEnabled() {
++    const char *value = std::getenv("MC_ASCEND_AIV_HOST_MAPPING");
++    return value != nullptr && std::strcmp(value, "0") != 0;
++}
++
++std::mutex aiv_host_allocations_mutex;
++std::unordered_map<void *, void *> aiv_host_allocations;
++
++}  // namespace
++#endif
++
+ bool isPortAvailable(int port) {
+     int sock = socket(AF_INET, SOCK_STREAM, 0);
+     if (sock < 0) return false;
+@@ -126,6 +143,62 @@ void *allocate_buffer_allocator_memory(size_t total_size,
+             return va;
+         }
+ #endif
++        if (aivHostMappingEnabled()) {
++            constexpr size_t kAivHostAlignment = 2 * 1024 * 1024;
++            const size_t effective_alignment =
++                std::max(alignment, kAivHostAlignment);
++            if (total_size > SIZE_MAX - effective_alignment + 1) {
++                LOG(ERROR) << "AIV host allocation size overflow";
++                return nullptr;
++            }
++
++            aclrtMallocAttribute va_attribute{};
++            va_attribute.attr = ACL_RT_MEM_ATTR_VA_FLAG;
++            va_attribute.value.vaFlag = 1;
++            aclrtMallocConfig host_config{};
++            host_config.attrs = &va_attribute;
++            host_config.numAttrs = 1;
++
++            void *allocation = nullptr;
++            auto ret = aclrtMallocHostWithCfg(
++                &allocation,
++                total_size + effective_alignment - 1,
++                &host_config);
++            if (ret != ACL_ERROR_NONE) {
++                LOG(ERROR) << "Failed to allocate AIV-mappable host memory: "
++                           << ret;
++                return nullptr;
++            }
++
++            const uintptr_t aligned_address =
++                (reinterpret_cast<uintptr_t>(allocation) +
++                 effective_alignment - 1) &
++                ~(static_cast<uintptr_t>(effective_alignment - 1));
++            void *buffer = reinterpret_cast<void *>(aligned_address);
++            void *device_visible_buffer = nullptr;
++            ret = aclrtHostRegister(buffer, total_size,
++                                    ACL_HOST_REGISTER_MAPPED,
++                                    &device_visible_buffer);
++            if (ret != ACL_ERROR_NONE || device_visible_buffer != buffer) {
++                LOG(ERROR) << "Failed to map Mooncake Store host memory for "
++                              "AIV, ret:"
++                           << ret << ", host:" << buffer
++                           << ", device:" << device_visible_buffer;
++                if (ret == ACL_ERROR_NONE) {
++                    (void)aclrtHostUnregister(buffer);
++                }
++                (void)aclrtFreeHost(allocation);
++                return nullptr;
++            }
++            {
++                std::lock_guard<std::mutex> lock(
++                    aiv_host_allocations_mutex);
++                aiv_host_allocations.emplace(buffer, allocation);
++            }
++            LOG(INFO) << "MOONCAKE_AIV_HOST_MAPPING addr=" << buffer
++                      << " bytes=" << total_size;
++            return buffer;
++        }
+         void *buffer = nullptr;
+         auto ret = aclrtMallocHost(&buffer, total_size);
+         if (ret != ACL_ERROR_NONE) {
+@@ -198,6 +271,24 @@ void free_memory(const std::string &protocol, void *ptr) {
+             return;
+         }
+ #endif
++        void *aiv_allocation = nullptr;
++        {
++            std::lock_guard<std::mutex> lock(aiv_host_allocations_mutex);
++            auto it = aiv_host_allocations.find(ptr);
++            if (it != aiv_host_allocations.end()) {
++                aiv_allocation = it->second;
++                aiv_host_allocations.erase(it);
++            }
++        }
++        if (aiv_allocation != nullptr) {
++            auto ret = aclrtHostUnregister(ptr);
++            if (ret != ACL_ERROR_NONE) {
++                LOG(ERROR) << "Failed to unregister AIV host memory: "
++                           << ret;
++            }
++            (void)aclrtFreeHost(aiv_allocation);
++            return;
++        }
+         aclrtFreeHost(ptr);
+         return;
+     }

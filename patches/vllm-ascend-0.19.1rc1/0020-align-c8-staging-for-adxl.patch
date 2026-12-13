@@ -1,0 +1,56 @@
+diff --git a/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/pool_worker.py b/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/pool_worker.py
+--- a/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/pool_worker.py
++++ b/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/pool_worker.py
+@@ -209,21 +209,41 @@ class KVPoolWorker:
+         if self.enable_c8_store_quant:
+             max_batched_tokens = self.vllm_config.scheduler_config.max_num_batched_tokens
+             stage_blocks = max(1, math.ceil(max_batched_tokens / self.block_size))
+-            self.c8_store_stage = [
+-                torch.empty(
+-                    (stage_blocks, *cache.shape[1:]),
+-                    dtype=torch.int8,
+-                    device=cache.device,
+-                )
+-                for cache in first_kv_cache_tuple
+-            ]
+-            for stage in self.c8_store_stage:
++            alignment = 2 * 1024 * 1024
++            self.c8_store_stage_backing = []
++            self.c8_store_stage = []
++            registration_lengths = []
++            for cache in first_kv_cache_tuple:
++                stage_shape = (stage_blocks, *cache.shape[1:])
++                stage_bytes = math.prod(stage_shape)
++                registration_bytes = math.ceil(stage_bytes / alignment) * alignment
++                backing = torch.empty(
++                    registration_bytes + alignment - 1,
++                    dtype=torch.int8,
++                    device=cache.device,
++                )
++                offset = (-backing.data_ptr()) % alignment
++                stage = backing[offset : offset + stage_bytes].view(stage_shape)
++                if stage.data_ptr() % alignment != 0:
++                    raise RuntimeError(
++                        f"C8 staging address is not {alignment}-byte aligned: "
++                        f"{stage.data_ptr():#x}"
++                    )
++                self.c8_store_stage_backing.append(backing)
++                self.c8_store_stage.append(stage)
++                registration_lengths.append(registration_bytes)
++            for stage, registration_bytes in zip(
++                self.c8_store_stage, registration_lengths
++            ):
+                 ptrs.append(stage.data_ptr())
+-                lengths.append(stage.numel() * stage.element_size())
++                lengths.append(registration_bytes)
+             logger.info(
+-                "C8_STORE_BOUNDARY_STAGING blocks=%d tensors=%d",
++                "C8_ADXL_ALIGNED_STAGING blocks=%d tensors=%d "
++                "alignment=%d registration_bytes=%s",
+                 stage_blocks,
+                 len(self.c8_store_stage),
++                alignment,
++                registration_lengths,
+             )
+ 
+         self.m_store.register_buffer(ptrs, lengths)

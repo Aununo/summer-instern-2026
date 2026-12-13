@@ -1,0 +1,44 @@
+diff --git a/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/config_data.py b/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/config_data.py
+--- a/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/config_data.py
++++ b/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/config_data.py
+@@ -130,7 +130,7 @@ class ChunkedTokenDatabase:
+         size_list = []
+         length = len(self.block_len)
+         for i in range(length):
+-            addr = self.kv_caches_base_addr[layer_id * length] + block_id * self.block_len[i]
++            addr = self.kv_caches_base_addr[layer_id * length + i] + block_id * self.block_len[i]
+             size = int(self.block_len[i] / self.block_size * (end - start))
+             addr_list.append(addr)
+             size_list.append(size)
+diff --git a/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/kv_transfer.py b/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/kv_transfer.py
+--- a/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/kv_transfer.py
++++ b/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/kv_transfer.py
+@@ -1,4 +1,5 @@
+ import logging
++import os
+ import queue
+ import threading
+ from collections import defaultdict
+@@ -410,7 +411,22 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
+         key_list_c = key_list[self.tp_rank % len(key_list) :] + key_list[: self.tp_rank % len(key_list)]
+         addr_list_c = addr_list[self.tp_rank % len(addr_list) :] + addr_list[: self.tp_rank % len(addr_list)]
+         size_list_c = size_list[self.tp_rank % len(size_list) :] + size_list[: self.tp_rank % len(size_list)]
++        if os.getenv("VLLM_ASCEND_LAYERWISE_TRACE") == "1":
++            segments = [
++                (addr, size)
++                for addresses, sizes in zip(addr_list_c, size_list_c)
++                for addr, size in zip(addresses, sizes)
++            ]
++            logger.info(
++                "AIV_LAYERWISE_SEGMENTS req_id=%s layer=%d chunks=%d segments=%d bytes=%d layout=%s",
++                req_meta.req_id,
++                req_meta.layer_id,
++                len(key_list_c),
++                len(segments),
++                sum(size for _, size in segments),
++                ";".join(f"0x{addr:x}:{size}" for addr, size in segments),
++            )
+         self.m_store.get(key_list_c, addr_list_c, size_list_c)
+ 
+         self.request_queue.task_done()
+         self.get_event.set()

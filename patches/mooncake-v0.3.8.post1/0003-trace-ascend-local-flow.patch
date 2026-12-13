@@ -1,0 +1,67 @@
+diff --git a/mooncake-transfer-engine/src/transport/ascend_transport/ascend_direct_transport/ascend_direct_transport.cpp b/mooncake-transfer-engine/src/transport/ascend_transport/ascend_direct_transport/ascend_direct_transport.cpp
+--- a/mooncake-transfer-engine/src/transport/ascend_transport/ascend_direct_transport/ascend_direct_transport.cpp
++++ b/mooncake-transfer-engine/src/transport/ascend_transport/ascend_direct_transport/ascend_direct_transport.cpp
+@@ -302,6 +302,10 @@ void AscendDirectTransport::enqueue(F &&f, Args &&...args) {
+ }
+ 
+ void AscendDirectTransport::submitSlices(std::vector<Slice *> &slice_list) {
++    if (localCopyTraceEnabled()) {
++        LOG(INFO) << "MOONCAKE_FLOW_TRACE stage=submit_slices slices="
++                  << slice_list.size();
++    }
+     std::unordered_map<SegmentID, std::vector<Slice *>> seg_to_slices;
+     for (auto slice : slice_list) {
+         seg_to_slices[slice->target_id].push_back(slice);
+@@ -310,6 +314,10 @@ void AscendDirectTransport::submitSlices(std::vector<Slice *> &slice_list) {
+         enqueue([this, moved_slices = std::move(slices)] {
+             static thread_local bool context_set = false;
+             if (!context_set) {
++                if (localCopyTraceEnabled()) {
++                    LOG(INFO)
++                        << "MOONCAKE_FLOW_TRACE stage=set_worker_context";
++                }
+                 auto ret = aclrtSetCurrentContext(rt_context_);
+                 if (ret) {
+                     LOG(ERROR)
+@@ -319,6 +327,10 @@ void AscendDirectTransport::submitSlices(std::vector<Slice *> &slice_list) {
+                 }
+                 context_set = true;
+             }
++            if (localCopyTraceEnabled()) {
++                LOG(INFO) << "MOONCAKE_FLOW_TRACE stage=process_slices slices="
++                          << moved_slices.size();
++            }
+             processSliceList(moved_slices);
+         });
+     }
+@@ -377,6 +389,10 @@ Status AscendDirectTransport::submitTransferTask(
+     const std::vector<TransferTask *> &task_list) {
+     std::vector<Slice *> slice_list;
+     slice_list.reserve(task_list.size());
++    if (localCopyTraceEnabled()) {
++        LOG(INFO) << "MOONCAKE_FLOW_TRACE stage=submit_tasks tasks="
++                  << task_list.size();
++    }
+ 
+     for (auto index : task_list) {
+         assert(index);
+@@ -768,6 +784,9 @@ void AscendDirectTransport::processSliceList(
+     if (slice_list.empty()) {
+         return;
+     }
++    if (localCopyTraceEnabled()) {
++        LOG(INFO) << "MOONCAKE_FLOW_TRACE stage=lookup_segment";
++    }
+     auto it = need_update_metadata_segs_.find(slice_list[0]->target_id);
+     auto target_segment_desc = metadata_->getSegmentDescByID(
+         slice_list[0]->target_id, (it != need_update_metadata_segs_.end()));
+@@ -796,6 +815,9 @@ void AscendDirectTransport::processSliceList(
+         return;
+     }
+     if (target_adxl_engine_name == local_adxl_engine_name_) {
++        if (localCopyTraceEnabled()) {
++            LOG(INFO) << "MOONCAKE_FLOW_TRACE stage=local_copy";
++        }
+         auto start = std::chrono::steady_clock::now();
+         localCopy(slice_list[0]->opcode, slice_list);
+         LOG(INFO) << "Local copy time: "

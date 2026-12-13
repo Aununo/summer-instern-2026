@@ -1,0 +1,82 @@
+diff --git a/mooncake-transfer-engine/src/transport/ascend_transport/ascend_direct_transport/ascend_direct_transport.cpp b/mooncake-transfer-engine/src/transport/ascend_transport/ascend_direct_transport/ascend_direct_transport.cpp
+index 5706df1..9c1e380 100644
+--- a/mooncake-transfer-engine/src/transport/ascend_transport/ascend_direct_transport/ascend_direct_transport.cpp
++++ b/mooncake-transfer-engine/src/transport/ascend_transport/ascend_direct_transport/ascend_direct_transport.cpp
+@@ -20,6 +20,7 @@
+ #include <cassert>
+ #include <cstddef>
+ #include <cstdint>
++#include <cstdlib>
+ #include <memory>
+ #include <queue>
+ #include <string>
+@@ -40,6 +41,31 @@ constexpr size_t kMemcpyBatchLimit = 4096U;
+ constexpr int64_t kMillisToNano = 1000000;
+ constexpr size_t kDefaultThreadPoolSize = 8U;
+ constexpr size_t kAsyncTaskLimit = 100U;
++
++const char *memcpyKindName(aclrtMemcpyKind kind) {
++    switch (kind) {
++        case ACL_MEMCPY_HOST_TO_HOST:
++            return "H2H";
++        case ACL_MEMCPY_HOST_TO_DEVICE:
++            return "H2D";
++        case ACL_MEMCPY_DEVICE_TO_HOST:
++            return "D2H";
++        case ACL_MEMCPY_DEVICE_TO_DEVICE:
++            return "D2D";
++        default:
++            return "UNKNOWN";
++    }
++}
++
++size_t totalBytes(const std::vector<Transport::Slice *> &slice_list) {
++    size_t bytes = 0;
++    for (const auto *slice : slice_list) bytes += slice->length;
++    return bytes;
++}
++
++bool localCopyTraceEnabled() {
++    return std::getenv("MC_ASCEND_LOCAL_COPY_TRACE") != nullptr;
++}
+ }  // namespace
+ 
+ AscendDirectTransport::AscendDirectTransport() : running_(false) {}
+@@ -1012,6 +1038,13 @@ aclError AscendDirectTransport::copyWithBatch(
+                                sizes.size(), attrs.data(), attrsIds.data(),
+                                attrs.size(), &fail_idx);
+     }
++    if (localCopyTraceEnabled() && ret != ACL_ERROR_RT_FEATURE_NOT_SUPPORT) {
++        size_t batch_bytes = 0;
++        for (size_t size : sizes) batch_bytes += size;
++        LOG(INFO) << "MOONCAKE_LOCAL_COPY backend=sdma_batch kind="
++                  << memcpyKindName(kind) << " slices=" << batch_num
++                  << " bytes=" << batch_bytes << " ret=" << ret;
++    }
+     if (ret != ACL_ERROR_RT_FEATURE_NOT_SUPPORT) {
+         if (ret == ACL_ERROR_NONE) {
+             VLOG(1) << "Copy with aclrtMemcpyBatch suc.";
+@@ -1032,6 +1065,11 @@ aclError AscendDirectTransport::copyWithBatch(
+ void AscendDirectTransport::copyWithSync(TransferRequest::OpCode opcode,
+                                          const std::vector<Slice *> &slice_list,
+                                          aclrtMemcpyKind kind) {
++    if (localCopyTraceEnabled()) {
++        LOG(INFO) << "MOONCAKE_LOCAL_COPY backend=sdma_sync kind="
++                  << memcpyKindName(kind) << " slices=" << slice_list.size()
++                  << " bytes=" << totalBytes(slice_list);
++    }
+     for (auto &slice : slice_list) {
+         auto local_ptr = slice->source_addr;
+         auto remote_ptr =
+@@ -1055,6 +1093,11 @@ void AscendDirectTransport::copyWithSync(TransferRequest::OpCode opcode,
+ void AscendDirectTransport::copyWithAsync(
+     TransferRequest::OpCode opcode, const std::vector<Slice *> &slice_list,
+     aclrtMemcpyKind kind) {
++    if (localCopyTraceEnabled()) {
++        LOG(INFO) << "MOONCAKE_LOCAL_COPY backend=sdma_async kind="
++                  << memcpyKindName(kind) << " slices=" << slice_list.size()
++                  << " bytes=" << totalBytes(slice_list);
++    }
+     std::vector<Slice *> async_list;
+     aclError ret;
+     for (auto &slice : slice_list) {

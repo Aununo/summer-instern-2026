@@ -1,0 +1,158 @@
+diff --git a/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/kv_transfer.py b/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/kv_transfer.py
+--- a/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/kv_transfer.py
++++ b/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/kv_transfer.py
+@@ -2,6 +2,7 @@
+ import os
+ import queue
+ import threading
++import time
+ from collections import defaultdict
+ from concurrent.futures import ThreadPoolExecutor
+ from typing import Any
+@@ -383,12 +384,32 @@
+         tp_rank: int,
+         dcp_size: int,
+         ready_event: threading.Event,
+-        get_event: threading.Event,
+     ):
+         super().__init__(
+             m_store, token_database, block_size, tp_rank, dcp_size, ready_event, name="KVCacheStoreLayerRecvingThread"
+         )
+-        self.get_event = get_event
++        self.finished_layers: set[tuple[str, int]] = set()
++        self.finished_layers_condition = threading.Condition()
++
++    def wait_for_layer(self, req_id: str, layer_id: int, timeout: float) -> bool:
++        key = (req_id, layer_id)
++        started = time.perf_counter_ns()
++        with self.finished_layers_condition:
++            finished = self.finished_layers_condition.wait_for(
++                lambda: key in self.finished_layers,
++                timeout=timeout,
++            )
++            if finished:
++                self.finished_layers.remove(key)
++        if os.getenv("VLLM_ASCEND_LAYERWISE_TRACE") == "1":
++            logger.info(
++                "AIV_LAYERWISE_PREFETCH_WAIT req_id=%s layer=%d wait_us=%d finished=%d",
++                req_id,
++                layer_id,
++                (time.perf_counter_ns() - started) // 1000,
++                finished,
++            )
++        return finished
+ 
+     def add_request(  # type: ignore[override]
+         self, req_meta: LayerMultiBlockReqMeta
+@@ -428,5 +449,7 @@
+             )
+         self.m_store.get(key_list_c, addr_list_c, size_list_c)
+ 
++        with self.finished_layers_condition:
++            self.finished_layers.add((req_meta.req_id, req_meta.layer_id))
++            self.finished_layers_condition.notify_all()
+         self.request_queue.task_done()
+-        self.get_event.set()
+diff --git a/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/pool_worker.py b/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/pool_worker.py
+--- a/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/pool_worker.py
++++ b/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/pool_worker.py
+@@ -76,6 +76,10 @@
+ 
+         self.kv_role = vllm_config.kv_transfer_config.kv_role
+         self.load_async = vllm_config.kv_transfer_config.kv_connector_extra_config.get("load_async", False)
++        self.layerwise_prefetch_depth = max(
++            1,
++            int(vllm_config.kv_transfer_config.kv_connector_extra_config.get("layerwise_prefetch_depth", 1)),
++        )
+         self.consumer_is_to_put = vllm_config.kv_transfer_config.kv_connector_extra_config.get(
+             "consumer_is_to_put", False
+         )
+@@ -200,7 +204,7 @@
+         self.token_database.set_block_len(self.block_len)
+ 
+         if self.use_layerwise:
+-            self.get_event = threading.Event()
++            logger.info("Layerwise prefetch depth: %d", self.layerwise_prefetch_depth)
+             if self.kv_role in ["kv_producer", "kv_both"]:
+                 ready_event_sending = threading.Event()
+                 self.kv_send_thread = KVCacheStoreLayerSendingThread(
+@@ -223,7 +227,6 @@
+                 self.tp_rank,
+                 self.dcp_size,
+                 ready_event,
+-                self.get_event,
+             )
+             self.kv_recv_thread.start()
+             ready_event.wait()
+@@ -298,8 +301,7 @@
+     def wait_for_layer_load(self) -> None:
+         for layerwise_retriever in self.layerwise_retrievers:
+             ret_token_mask = next(layerwise_retriever)
+-            if self.current_layer == self.num_layers - 1:
+-                assert ret_token_mask is not None
++            if ret_token_mask is not None:
+                 num_retrieved_tokens = ret_token_mask.sum().item()
+                 logger.debug("Retrieved %s tokens", num_retrieved_tokens)
+ 
+@@ -384,7 +386,6 @@
+         starts = []
+         ends = []
+         keys = []
+-        first_flag = True
+         for start, end, key in self.token_database.process_tokens(token_len, request.block_hashes, mask_num):
+             keys_multi_layer = key.split_layers(self.num_layers)
+             starts.append(start)
+@@ -395,20 +396,34 @@
+         if keys:
+             # Transpose the keys into layer major format
+             keys = [list(row) for row in zip(*keys)]  # [num_layer,block_num]
+-            for layer_id, keys_multi_chunk in enumerate(keys):
+-                if not first_flag:
+-                    is_finish = self.get_event.wait(timeout=3)  # try---cache
+-                    if not is_finish:
+-                        logger.info("Layerwise get failed")
+-                self.get_event.clear()
++
++            def submit(layer_id: int) -> None:
+                 req_meta = LayerMultiBlockReqMeta(
+-                    request.req_id, keys_multi_chunk, starts, ends, request.block_ids, layer_id
++                    request.req_id, keys[layer_id], starts, ends, request.block_ids, layer_id
+                 )
+                 self.kv_recv_thread.add_request(  # type: ignore[union-attr, call-arg]
+                     req_meta
+                 )  # type: ignore[union-attr, call-arg, arg-type]
+-                first_flag = False
+-                yield None
++
++            next_layer = min(self.layerwise_prefetch_depth, len(keys))
++            for layer_id in range(next_layer):
++                submit(layer_id)
++            yield None
++
++            for layer_id in range(len(keys)):
++                is_finished = self.kv_recv_thread.wait_for_layer(  # type: ignore[union-attr]
++                    request.req_id,
++                    layer_id,
++                    timeout=30,
++                )
++                if not is_finished:
++                    raise RuntimeError(
++                        f"Layerwise get failed for request {request.req_id}, layer {layer_id}"
++                    )
++                if next_layer < len(keys):
++                    submit(next_layer)
++                    next_layer += 1
++                yield ret_mask if layer_id == len(keys) - 1 else None
+         else:
+             # If no cache are found, we still need to yield to avoid
+             # `StopIteration`
+@@ -418,7 +433,8 @@
+         retrieved_tokens = torch.sum(ret_mask)
+         logger.debug("Retrieved %s out of %s out of total %s tokens", retrieved_tokens, num_required_tokens, token_len)
+ 
+-        yield ret_mask
++        if not keys:
++            yield ret_mask
+ 
+     def store_layer(
+         self,

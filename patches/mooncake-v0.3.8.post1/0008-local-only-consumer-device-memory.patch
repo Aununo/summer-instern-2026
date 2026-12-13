@@ -1,0 +1,21 @@
+diff --git a/mooncake-transfer-engine/src/transport/ascend_transport/ascend_direct_transport/ascend_direct_transport.cpp b/mooncake-transfer-engine/src/transport/ascend_transport/ascend_direct_transport/ascend_direct_transport.cpp
+--- a/mooncake-transfer-engine/src/transport/ascend_transport/ascend_direct_transport/ascend_direct_transport.cpp
++++ b/mooncake-transfer-engine/src/transport/ascend_transport/ascend_direct_transport/ascend_direct_transport.cpp
+@@ -581,6 +581,17 @@ int AscendDirectTransport::registerLocalMemory(void *addr, size_t length,
+     if (mem_type == adxl::MEM_HOST && use_buffer_pool_) {
+         return 0;
+     }
++    const char *device_local_only =
++        std::getenv("MC_ASCEND_DEVICE_LOCAL_ONLY");
++    if (mem_type == adxl::MEM_DEVICE && device_local_only != nullptr &&
++        std::strcmp(device_local_only, "0") != 0) {
++        // MOONCAKE_DEVICE_LOCAL_ONLY: local H2D uses the metadata mapping and
++        // never consumes an ADXL MemHandle.  Do not expose the consumer's 128
++        // layerwise KV tensors to peer Connect.
++        LOG(INFO) << "MOONCAKE_DEVICE_LOCAL_ONLY addr:" << addr
++                  << ", length:" << length;
++        return 0;
++    }
+     adxl::MemHandle mem_handle;
+     auto adxl_ret = adxl_->RegisterMem(mem_desc, mem_type, mem_handle);
+     if (adxl_ret != adxl::SUCCESS) {
